@@ -1,73 +1,254 @@
-# Distributed Rate Limiter
+# Production Rate Limiter: Distributed Concurrency Study
 
 ## Overview
-This project implements a distributed rate limiter suitable for controlling access to APIs and services in a production environment. It ensures that requests are processed without overwhelming the system, preventing abuse and ensuring fair usage.
 
-## Features
-- **Distributed Architecture**: Built to work across multiple instances to provide consistent rate limiting.
-- **Configurable Limits**: Easily adjustable rate limits according to user, endpoint, or global settings.
-- **Multiple Backends Supported**: Can be configured to use various storages like Redis, MongoDB, etc.
-- **High Performance**: Designed to handle thousands of requests per second with minimal latency.
+This project implements and compares three distributed rate limiting strategies using Redis.
 
-## Installation
-You can install the rate limiter using the following command:
+The goal is not just to implement rate limiting, but to explore:
 
-```bash
-pip install rate-limiter
-```
+- Concurrency behavior
+- Hotspot contention
+- Optimistic vs atomic coordination
+- Tradeoffs between correctness and performance
+- Real-world distributed system patterns
 
-## Usage
-To use the rate limiter, you can start by creating an instance of the rate limiter and configuring the limits:
+All implementations are modular and tested under concurrent load.
 
-```python
-from rate_limiter import RateLimiter
+---
 
-limiter = RateLimiter(max_requests=10, period=60)  # 10 requests per minute
+## Implemented Strategies
 
-@limiter.limit
-def my_api_function():
-    # Your API logic here
-    pass
-```
+### 1️⃣ Fixed Window (Atomic INCR)
+
+**Technique:** Redis `INCR`
+
+Each time window gets a unique key:
+
+rate_limit:{user_id}:{timestamp_second}
+
+Every request increments a counter atomically.
+
+If the counter exceeds the limit → request is rejected.
+
+**Characteristics**
+
+- Fully atomic
+- No retries
+- Very high throughput
+- Simple and production-friendly
+- Boundary burst issue possible
+
+---
+
+### 2️⃣ Token Bucket (Non-Atomic)
+
+**Technique:** Read-modify-write
+
+Each user has:
+
+- tokens
+- last_refill_timestamp
+
+On each request:
+1. Refill tokens based on elapsed time
+2. If token available → consume
+3. Otherwise reject
+
+**Characteristics**
+
+- Smooth refill behavior
+- Burst tolerant
+- NOT safe under concurrency
+- Vulnerable to race conditions
+
+---
+
+### 3️⃣ Token Bucket with WATCH + MULTI
+
+**Technique:** Redis optimistic locking
+
+Flow:
+1. WATCH key
+2. Read state
+3. Compute new tokens
+4. MULTI
+5. EXEC
+6. Retry if conflict
+
+**Characteristics**
+
+- Concurrency safe
+- Correct under contention
+- Retry storms under hotspot load
+- Increased latency at high concurrency
+
+---
+
+## Architecture
+
+Client  
+↓  
+FastAPI Service  
+↓  
+Redis (shared state authority)
+
+Redis enforces coordination across all requests.
+
+---
+
+## Load Testing
+
+The load test simulates concurrent requests to a single hot key.
+
+Configuration:
+
+- 200 total requests
+- 50 concurrent workers
+- Same user ID (hotspot scenario)
+
+Example output:
+
+RESULTS
+
+Algorithm  Total   Allowed   Rejected   Time(s)
+------------------------------------------------
+incr       200     5         195        2.13
+tb         200     20        180        2.35
+watch      200     20        180        2.51
+
+---
+
+## Key Learnings
+
+### 1️⃣ Hot Keys Create Retry Storms
+
+Optimistic locking (WATCH + MULTI) performs well under moderate load.
+
+Under hotspot contention:
+- Retry loops increase
+- CPU usage increases
+- Latency becomes unstable
+
+---
+
+### 2️⃣ Simplicity Often Wins
+
+Atomic INCR:
+- Eliminates retries entirely
+- Is highly predictable
+- Scales cleanly
+
+For infrastructure protection use cases, simplicity is powerful.
+
+---
+
+### 3️⃣ Token Bucket vs Fixed Window
+
+Token bucket:
+- Smooth traffic shaping
+- Better burst handling
+
+Fixed window:
+- Simpler
+- Faster
+- More predictable
+
+Production systems often start simple and evolve only when required.
+
+---
+
+### 4️⃣ Configuration Masks Behavior
+
+Refill rate and burst size heavily influence observed results.
+
+Improper tuning can make a system appear broken when it is functioning correctly.
+
+---
+
+### 5️⃣ Distributed Coordination Is Expensive
+
+Rate limiting is fundamentally a coordination problem.
+
+More coordination:
+- More latency
+- More retries
+- More system complexity
+
+Production systems must balance correctness with performance.
+
+---
+
+## How To Run
+
+### 1️⃣ Start Redis
+
+redis-server
+
+---
+
+### 2️⃣ Install Dependencies
+
+pip install -r requirements.txt
+
+---
+
+### 3️⃣ Start FastAPI Server
+
+uvicorn app:app --host 0.0.0.0 --port 8000
+
+Open:
+
+http://localhost:8000/docs
+
+Available endpoints:
+
+POST /allow/incr/{user_id}
+POST /allow/tb/{user_id}
+POST /allow/watch/{user_id}
+
+---
+
+### 4️⃣ Run Load Tests
+
+python load_test.py
+
+---
 
 ## Configuration
-The rate limiter can be configured using environment variables or a configuration file.
 
-Example of configuration file (config.yaml):
-```yaml
-rate_limiter:
-  max_requests: 100
-  period: 3600  # 100 requests per hour
-  storage:
-    type: redis
-    host: redis-server
-    port: 6379
-```
+You can modify:
 
-## Example
-Here is an example of how to implement the rate limiter in a Flask app:
+Fixed Window:
+- LIMIT
+- WINDOW
 
-```python
-from flask import Flask
-from rate_limiter import RateLimiter
+Token Bucket:
+- RATE
+- BURST
 
-app = Flask(__name__)
-limiter = RateLimiter(max_requests=5, period=10)  # 5 requests every 10 seconds
+Load parameters:
+- REQUESTS
+- WORKERS
 
-@app.route('/api/resource')
-@limiter.limit
-def resource():
-    return "This is a rate-limited resource."
+---
 
-if __name__ == '__main__':
-    app.run(debug=True)
-```
+## Why This Project Exists
 
-## Contribution
-Contributions are welcome! Please feel free to submit a pull request or open an issue.
+This project was built as a focused engineering study to understand:
 
-## License
-This project is licensed under the MIT License. See the LICENSE file for more details.
+- Distributed concurrency control
+- Optimistic vs atomic coordination
+- Behavior under hotspot traffic
+- Real-world scaling implications
 
-## Contact
-For any inquiries or support, please contact [amritesh09](https://github.com/amritesh09).
+It intentionally avoids Kubernetes and cloud infrastructure to focus purely on distributed algorithm behavior.
+
+---
+
+## Final Thought
+
+Rate limiting is not about perfect fairness.
+
+It is about protecting downstream systems.
+
+Correctness, simplicity, and performance must be balanced intentionally.
