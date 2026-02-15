@@ -110,11 +110,7 @@ Example output:
 
 RESULTS
 
-Algorithm  Total   Allowed   Rejected   Time(s)
-------------------------------------------------
-incr       200     5         195        2.13
-tb         200     20        180        2.35
-watch      200     20        180        2.51
+![alt text](image.png)
 
 ---
 
